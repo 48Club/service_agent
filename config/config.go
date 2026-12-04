@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/48Club/service_agent/limit"
+	"github.com/48Club/service_agent/stats"
 	mapset "github.com/deckarep/golang-set/v2"
 )
 
@@ -19,6 +20,19 @@ type Config struct {
 	SkipLimitMethodsHelper []string                     `json:"skip_limit_methods"`
 	SkipLimitMethods       mapset.Set[string]           `json:"-"` // 跳过限制的方法, 用于快速查找
 	MaxBatchQuery          int                          `json:"max_batch_query"`
+	GetLogsWatch           GetLogsWatchConfig           `json:"get_logs_watch"`
+}
+
+// GetLogsWatchConfig controls the eth_getLogs range statistics collector.
+// It is disabled unless Enabled is true.
+type GetLogsWatchConfig struct {
+	Enabled   bool             `json:"enabled"`
+	File      string           `json:"file"`
+	Interval  int              `json:"interval"`  // seconds between snapshots
+	Threshold uint64           `json:"threshold"` // minimum block range (exclusive)
+	TopN      int              `json:"top_n"`
+	MaxKeys   int              `json:"max_keys"`
+	Collector *stats.Collector `json:"-"`
 }
 
 type exceptionLimiter struct {
@@ -50,4 +64,28 @@ func init() {
 
 	GlobalConfig.Domains = mapset.NewSet(GlobalConfig.DomainsHelper...)
 	GlobalConfig.SkipLimitMethods = mapset.NewSet(GlobalConfig.SkipLimitMethodsHelper...)
+
+	watch := &GlobalConfig.GetLogsWatch
+	if watch.Interval <= 0 {
+		watch.Interval = 60
+	}
+	if watch.Threshold == 0 {
+		watch.Threshold = stats.DefaultThreshold
+	}
+	if watch.TopN <= 0 {
+		watch.TopN = stats.DefaultTopN
+	}
+	if watch.MaxKeys <= 0 {
+		watch.MaxKeys = stats.DefaultMaxKeys
+	}
+	if watch.File == "" {
+		watch.File = "getlogs_stats.json"
+	}
+	if watch.Enabled {
+		watch.Collector = stats.NewCollector(stats.Options{
+			Threshold: watch.Threshold,
+			TopN:      watch.TopN,
+			MaxKeys:   watch.MaxKeys,
+		})
+	}
 }

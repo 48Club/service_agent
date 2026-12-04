@@ -55,9 +55,24 @@ The direct peer (`RemoteIP`) must be a Cloudflare IP (embedded `cloudflare/ips-v
 
 `httputil.ReverseProxy` to `sentry`: preserves the client `Host`, strips `cf-*` request headers, sets `X-Forwarded-Proto`, caps the response body at 100 MB, and returns 502 on upstream errors. The local `ethclient` package's `Send2Sentry` exists but is not used by the request path.
 
+### eth_getLogs range statistics (`stats`, `tools/getlogs.go`)
+
+`get_logs_watch` is disabled by default. When enabled, `tools.DecodeRequestBody` observes every `eth_getLogs` sub-request (single, batch, and WebSocket) at call time — statistics are advisory and never affect forwarding. Requests with `toBlock - fromBlock > threshold` (default 250) are counted by address and topic, both globally and per Host. Missing / `latest` / `safe` / `finalized` / `pending` block tags resolve against a latest height cached from `sentry` and refreshed every 3 s in the background; the request path never calls the node. Addresses (string or array; missing → `*`) and topics (all positions, OR arrays flattened) are deduplicated within a request, lowercased, and bounded by `max_keys` per map. `stats.RunReporter` rewrites the configured JSON file every `interval` seconds with window (reset per snapshot) and cumulative scopes, top-N lists, parse-error/dropped-key counters, and latest-height metadata.
+
 ### Config (`config`)
 
-`config.json` is read once at process start and is gitignored. Fields: `sentry`, `cdn_platforms`, `domains`, `exception_limiter` (`domain`, `x-48-token`, `window` in seconds, `limit`), `skip_limit_methods`, `max_batch_query`. Derived lookup sets/maps are built in `init()`; tests that need a different `SkipLimitMethods` must set `config.GlobalConfig.SkipLimitMethods` themselves.
+`config.json` is read once at process start and is gitignored. Fields: `sentry`, `cdn_platforms`, `domains`, `exception_limiter` (`domain`, `x-48-token`, `window` in seconds, `limit`), `skip_limit_methods`, `max_batch_query`, and the optional `get_logs_watch` block (`enabled`, `file`, `interval` seconds, `threshold`, `top_n`, `max_keys`). Defaults when omitted: interval 60 s, threshold 250, top_n 20, max_keys 2000, file `getlogs_stats.json`. Derived lookup sets/maps are built in `init()`; tests that need a different `SkipLimitMethods` must set `config.GlobalConfig.SkipLimitMethods` themselves.
+
+```json
+"get_logs_watch": {
+  "enabled": true,
+  "file": "/var/lib/service_agent/getlogs_stats.json",
+  "interval": 60,
+  "threshold": 250,
+  "top_n": 20,
+  "max_keys": 2000
+}
+```
 
 ### Deployment scripts
 

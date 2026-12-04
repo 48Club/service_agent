@@ -67,6 +67,10 @@ func DecodeRequestBody(host string, body []byte) (resp gin.H, buildRespByAgent b
 			return
 		}
 
+		if web3Req.Method == "eth_getLogs" {
+			observeGetLogs(host, web3Req.Params)
+		}
+
 		// 方法名不合法 (含字母、数字、下划线以外的字符, 或下划线多于一次) 时, 直接由 agent 返回 method not available, 不再转发给后端
 		if !isValidMethodName(web3Req.Method) {
 			resp, buildRespByAgent = methodNotAvailable(web3Req), true
@@ -99,6 +103,9 @@ func DecodeRequestBody(host string, body []byte) (resp gin.H, buildRespByAgent b
 		txCount := 0
 
 		for _, v := range web3Reqs {
+			if v.Method == "eth_getLogs" {
+				observeGetLogs(host, v.Params)
+			}
 			if config.GlobalConfig.SkipLimitMethods.ContainsOne(v.Method) {
 				txCount++
 			}
