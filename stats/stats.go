@@ -1,6 +1,7 @@
 package stats
 
 import (
+	"container/heap"
 	"context"
 	"encoding/json"
 	"log"
@@ -18,8 +19,11 @@ const (
 	DefaultThreshold uint64 = 250
 	// DefaultTopN limits how many address/topic entries are written per list.
 	DefaultTopN = 20
-	// DefaultMaxKeys limits the number of distinct keys tracked per map.
+	// DefaultMaxKeys is the capacity of each heavy-hitter list.
 	DefaultMaxKeys = 2000
+
+	// AlgorithmSpaceSaving identifies the heavy-hitter algorithm in snapshots.
+	AlgorithmSpaceSaving = "space-saving"
 
 	maxHosts    = 32
 	maxKeyBytes = 128
@@ -51,9 +55,11 @@ type HostStats struct {
 }
 
 // ScopeStats holds counters for either the current window or all time.
+// Evictions counts heavy-hitter key replacements (approximations), not errors.
 type ScopeStats struct {
 	TotalGetLogs uint64               `json:"total_getlogs"`
 	LargeGetLogs uint64               `json:"large_getlogs"`
+	Evictions    uint64               `json:"evictions"`
 	Global       ListStats            `json:"global"`
 	Hosts        map[string]HostStats `json:"hosts,omitempty"`
 }
@@ -64,8 +70,9 @@ type Snapshot struct {
 	GeneratedAt           time.Time  `json:"generated_at"`
 	WindowSeconds         float64    `json:"window_seconds"`
 	Threshold             uint64     `json:"threshold"`
+	Algorithm             string     `json:"algorithm"`
+	KeyCapacity           int        `json:"key_capacity"`
 	ParseErrors           uint64     `json:"parse_errors"`
-	DroppedKeys           uint64     `json:"dropped_keys"`
 	LatestBlock           uint64     `json:"latest_block,omitempty"`
 	LatestBlockAgeSeconds float64    `json:"latest_block_age_seconds,omitempty"`
 	LatestBlockErrors     uint64     `json:"latest_block_errors"`
@@ -73,17 +80,123 @@ type Snapshot struct {
 	Cumulative            ScopeStats `json:"cumulative"`
 }
 
+type hhEntry struct {
+	key   string
+	count uint64
+}
+
+// heavyHitters tracks an approximate top-K set with the Space-Saving
+// algorithm: when full, the least frequent key is replaced by the new key and
+// inherits its count plus one. Counts are upper bounds, but a key that becomes
+// frequent after the list filled is still admitted once it displaces a colder
+// key (unlike a first-come-first-served capped map).
+type heavyHitters struct {
+	capacity  int
+	counts    map[string]uint64
+	entries   []hhEntry // min-heap by (count, key)
+	index     map[string]int
+	evictions uint64
+}
+
+func newHeavyHitters(capacity int) *heavyHitters {
+	if capacity < 1 {
+		capacity = 1
+	}
+	return &heavyHitters{
+		capacity: capacity,
+		counts:   make(map[string]uint64, capacity),
+		index:    make(map[string]int, capacity),
+	}
+}
+
+func (h *heavyHitters) Add(key string) {
+	if key == "" || len(key) > maxKeyBytes {
+		return
+	}
+
+	if count, ok := h.counts[key]; ok {
+		count++
+		h.counts[key] = count
+		i := h.index[key]
+		h.entries[i].count = count
+		heap.Fix(h, i)
+		return
+	}
+
+	if len(h.counts) >= h.capacity {
+		min := heap.Pop(h).(hhEntry)
+		h.evictions++
+		count := min.count + 1
+		h.counts[key] = count
+		heap.Push(h, hhEntry{key: key, count: count})
+		return
+	}
+
+	h.counts[key] = 1
+	heap.Push(h, hhEntry{key: key, count: 1})
+}
+
+// TopN returns the current heavy hitters sorted by approximate count.
+func (h *heavyHitters) TopN(n int) []KeyCount {
+	entries := make([]hhEntry, len(h.entries))
+	copy(entries, h.entries)
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].count != entries[j].count {
+			return entries[i].count > entries[j].count
+		}
+		return entries[i].key < entries[j].key
+	})
+	if n > 0 && len(entries) > n {
+		entries = entries[:n]
+	}
+	out := make([]KeyCount, 0, len(entries))
+	for _, entry := range entries {
+		out = append(out, KeyCount{Key: entry.key, Count: entry.count})
+	}
+	return out
+}
+
+func (h *heavyHitters) Len() int { return len(h.entries) }
+
+func (h *heavyHitters) Less(i, j int) bool {
+	if h.entries[i].count != h.entries[j].count {
+		return h.entries[i].count < h.entries[j].count
+	}
+	return h.entries[i].key < h.entries[j].key
+}
+
+func (h *heavyHitters) Swap(i, j int) {
+	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]
+	h.index[h.entries[i].key] = i
+	h.index[h.entries[j].key] = j
+}
+
+func (h *heavyHitters) Push(x any) {
+	entry := x.(hhEntry)
+	h.index[entry.key] = len(h.entries)
+	h.entries = append(h.entries, entry)
+}
+
+func (h *heavyHitters) Pop() any {
+	last := len(h.entries) - 1
+	entry := h.entries[last]
+	h.entries = h.entries[:last]
+	delete(h.index, entry.key)
+	delete(h.counts, entry.key)
+	return entry
+}
+
 type counters struct {
 	totalGetLogs uint64
 	largeGetLogs uint64
-	addresses    map[string]uint64
-	topics       map[string]uint64
+	addresses    *heavyHitters
+	topics       *heavyHitters
 }
 
-func newCounters() *counters {
+func newCounters(capacity int) *counters {
 	return &counters{
-		addresses: make(map[string]uint64),
-		topics:    make(map[string]uint64),
+		addresses: newHeavyHitters(capacity),
+		topics:    newHeavyHitters(capacity),
 	}
 }
 
@@ -91,15 +204,16 @@ func newCounters() *counters {
 type Collector struct {
 	opts Options
 
-	mu              sync.Mutex
-	since           time.Time
-	windowStart     time.Time
-	parseErrors     uint64
-	droppedKeys     uint64
-	window          counters
-	cumulative      counters
-	windowHosts     map[string]*counters
-	cumulativeHosts map[string]*counters
+	mu                      sync.Mutex
+	since                   time.Time
+	windowStart             time.Time
+	parseErrors             uint64
+	window                  *counters
+	cumulative              *counters
+	windowHosts             map[string]*counters
+	cumulativeHosts         map[string]*counters
+	windowHostEvictions     uint64
+	cumulativeHostEvictions uint64
 }
 
 // NewCollector creates a Collector, applying defaults for zero values.
@@ -118,8 +232,8 @@ func NewCollector(opts Options) *Collector {
 		opts:            opts,
 		since:           now,
 		windowStart:     now,
-		window:          *newCounters(),
-		cumulative:      *newCounters(),
+		window:          newCounters(opts.MaxKeys),
+		cumulative:      newCounters(opts.MaxKeys),
 		windowHosts:     make(map[string]*counters),
 		cumulativeHosts: make(map[string]*counters),
 	}
@@ -150,12 +264,16 @@ func (c *Collector) RecordGetLogs(host string, blockRange uint64, rangeKnown boo
 
 	c.window.largeGetLogs++
 	c.cumulative.largeGetLogs++
-	c.addKeys(&c.window, addresses, topics)
-	c.addKeys(&c.cumulative, addresses, topics)
+	c.addKeys(c.window, addresses, topics)
+	c.addKeys(c.cumulative, addresses, topics)
+
 	wHost, wDropped := c.hostCounters(c.windowHosts, host)
 	cHost, cDropped := c.hostCounters(c.cumulativeHosts, host)
-	if wDropped || cDropped {
-		c.droppedKeys++
+	if wDropped {
+		c.windowHostEvictions++
+	}
+	if cDropped {
+		c.cumulativeHostEvictions++
 	}
 	if wHost != nil {
 		wHost.largeGetLogs++
@@ -174,37 +292,18 @@ func (c *Collector) hostCounters(hosts map[string]*counters, host string) (*coun
 	if len(hosts) >= maxHosts {
 		return nil, true
 	}
-	hc := newCounters()
+	hc := newCounters(c.opts.MaxKeys)
 	hosts[host] = hc
 	return hc, false
 }
 
 func (c *Collector) addKeys(ct *counters, addresses, topics []string) {
 	for _, key := range addresses {
-		c.addKey(ct.addresses, key)
+		ct.addresses.Add(key)
 	}
 	for _, key := range topics {
-		c.addKey(ct.topics, key)
+		ct.topics.Add(key)
 	}
-}
-
-func (c *Collector) addKey(m map[string]uint64, key string) {
-	if key == "" {
-		return
-	}
-	if len(key) > maxKeyBytes {
-		c.droppedKeys++
-		return
-	}
-	if _, ok := m[key]; ok {
-		m[key]++
-		return
-	}
-	if len(m) >= c.opts.MaxKeys {
-		c.droppedKeys++
-		return
-	}
-	m[key] = 1
 }
 
 // Snapshot returns the current counters and resets the window counters.
@@ -218,58 +317,46 @@ func (c *Collector) Snapshot() Snapshot {
 		GeneratedAt:   now,
 		WindowSeconds: now.Sub(c.windowStart).Seconds(),
 		Threshold:     c.opts.Threshold,
+		Algorithm:     AlgorithmSpaceSaving,
+		KeyCapacity:   c.opts.MaxKeys,
 		ParseErrors:   c.parseErrors,
-		DroppedKeys:   c.droppedKeys,
-		Window:        c.scopeStats(c.window, c.windowHosts),
-		Cumulative:    c.scopeStats(c.cumulative, c.cumulativeHosts),
+		Window:        c.scopeStats(c.window, c.windowHosts, c.windowHostEvictions),
+		Cumulative:    c.scopeStats(c.cumulative, c.cumulativeHosts, c.cumulativeHostEvictions),
 	}
 
-	c.window = *newCounters()
+	c.window = newCounters(c.opts.MaxKeys)
 	c.windowHosts = make(map[string]*counters)
+	c.windowHostEvictions = 0
 	c.windowStart = now
 
 	return snap
 }
 
-func (c *Collector) scopeStats(ct counters, hosts map[string]*counters) ScopeStats {
+func (c *Collector) scopeStats(ct *counters, hosts map[string]*counters, hostEvictions uint64) ScopeStats {
+	evictions := ct.addresses.evictions + ct.topics.evictions + hostEvictions
 	out := ScopeStats{
 		TotalGetLogs: ct.totalGetLogs,
 		LargeGetLogs: ct.largeGetLogs,
 		Global: ListStats{
-			Addresses: topCounts(ct.addresses, c.opts.TopN),
-			Topics:    topCounts(ct.topics, c.opts.TopN),
+			Addresses: ct.addresses.TopN(c.opts.TopN),
+			Topics:    ct.topics.TopN(c.opts.TopN),
 		},
 	}
 	if len(hosts) > 0 {
 		out.Hosts = make(map[string]HostStats, len(hosts))
 		for host, hc := range hosts {
+			evictions += hc.addresses.evictions + hc.topics.evictions
 			out.Hosts[host] = HostStats{
 				LargeGetLogs: hc.largeGetLogs,
 				ListStats: ListStats{
-					Addresses: topCounts(hc.addresses, c.opts.TopN),
-					Topics:    topCounts(hc.topics, c.opts.TopN),
+					Addresses: hc.addresses.TopN(c.opts.TopN),
+					Topics:    hc.topics.TopN(c.opts.TopN),
 				},
 			}
 		}
 	}
+	out.Evictions = evictions
 	return out
-}
-
-func topCounts(m map[string]uint64, topN int) []KeyCount {
-	list := make([]KeyCount, 0, len(m))
-	for key, count := range m {
-		list = append(list, KeyCount{Key: key, Count: count})
-	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].Count != list[j].Count {
-			return list[i].Count > list[j].Count
-		}
-		return list[i].Key < list[j].Key
-	})
-	if topN > 0 && len(list) > topN {
-		list = list[:topN]
-	}
-	return list
 }
 
 // WriteSnapshotFile atomically writes a snapshot as indented JSON.

@@ -31,7 +31,7 @@ type GetLogsWatchConfig struct {
 	Interval  int              `json:"interval"`  // seconds between snapshots
 	Threshold uint64           `json:"threshold"` // minimum block range (exclusive)
 	TopN      int              `json:"top_n"`
-	MaxKeys   int              `json:"max_keys"`
+	MaxKeys   int              `json:"max_keys"` // capacity of each heavy-hitter list
 	Collector *stats.Collector `json:"-"`
 }
 

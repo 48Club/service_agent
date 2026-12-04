@@ -49,17 +49,42 @@ func TestCollectorThresholdAndScope(t *testing.T) {
 	assert.Equal(t, uint64(2), snap2.Cumulative.LargeGetLogs)
 }
 
-func TestCollectorTopNAndMaxKeys(t *testing.T) {
+func TestHeavyHittersAdmitsLateFrequentKey(t *testing.T) {
+	h := newHeavyHitters(2)
+	h.Add("a")
+	h.Add("b")
+	for range 10 {
+		h.Add("c")
+	}
+
+	top := h.TopN(2)
+	require.Len(t, top, 2)
+	assert.Equal(t, "c", top[0].Key)
+	// Space-Saving counts are upper bounds: c inherits the evicted key's
+	// count + 1, then increments 9 more times.
+	assert.Equal(t, uint64(11), top[0].Count)
+	assert.Equal(t, uint64(1), h.evictions)
+	_, ok := h.counts["a"]
+	assert.False(t, ok, "the tie-broken minimum key should have been evicted")
+}
+
+func TestCollectorHeavyHitters(t *testing.T) {
 	c := NewCollector(Options{Threshold: 250, TopN: 2, MaxKeys: 2})
 	c.RecordGetLogs("h", 300, true, []string{"b", "a", "c"}, []string{"t1", "t2", "t3"})
 
 	snap := c.Snapshot()
-	assert.Len(t, snap.Window.Global.Addresses, 2)
-	assert.Len(t, snap.Window.Global.Topics, 2)
-	// 3 addresses / 3 topics, cap of 2 each, across global+host and
-	// window+cumulative counter sets: one drop per oversized map.
-	assert.Equal(t, uint64(8), snap.DroppedKeys)
-	assert.Equal(t, "a", snap.Window.Global.Addresses[0].Key)
+	assert.Equal(t, AlgorithmSpaceSaving, snap.Algorithm)
+	assert.Equal(t, 2, snap.KeyCapacity)
+	assert.Equal(t, []KeyCount{{Key: "c", Count: 2}, {Key: "b", Count: 1}}, snap.Window.Global.Addresses)
+	assert.Equal(t, []KeyCount{{Key: "t3", Count: 2}, {Key: "t2", Count: 1}}, snap.Window.Global.Topics)
+	// One eviction per list (addresses + topics) across global + host.
+	assert.Equal(t, uint64(4), snap.Window.Evictions)
+	assert.Equal(t, uint64(4), snap.Cumulative.Evictions)
+
+	// Window evictions reset; cumulative evictions persist.
+	snap2 := c.Snapshot()
+	assert.Equal(t, uint64(0), snap2.Window.Evictions)
+	assert.Equal(t, uint64(4), snap2.Cumulative.Evictions)
 }
 
 func TestCollectorHostCap(t *testing.T) {
@@ -70,7 +95,10 @@ func TestCollectorHostCap(t *testing.T) {
 	}
 	snap := c.Snapshot()
 	assert.Len(t, snap.Cumulative.Hosts, maxHosts)
-	assert.Equal(t, uint64(5), snap.DroppedKeys)
+	// Hosts beyond maxHosts are no longer tracked; this is counted as an
+	// eviction, not as an error.
+	assert.Equal(t, uint64(5), snap.Window.Evictions)
+	assert.Equal(t, uint64(5), snap.Cumulative.Evictions)
 }
 
 func TestWriteSnapshotFile(t *testing.T) {
@@ -88,6 +116,8 @@ func TestWriteSnapshotFile(t *testing.T) {
 	var got Snapshot
 	require.NoError(t, json.Unmarshal(data, &got))
 	assert.Equal(t, uint64(250), got.Threshold)
+	assert.Equal(t, AlgorithmSpaceSaving, got.Algorithm)
+	assert.Equal(t, DefaultMaxKeys, got.KeyCapacity)
 	assert.Equal(t, uint64(1), got.Cumulative.LargeGetLogs)
 	assert.Equal(t, []KeyCount{{Key: "0xa", Count: 1}}, got.Cumulative.Global.Addresses)
 }
