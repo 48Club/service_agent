@@ -118,13 +118,19 @@ func CheckIPMiddleware(c *gin.Context) {
 		return
 	}
 
+	c.Header("X-Powered-By", "https://x.com/48club_official")
+	c.Request.Header.Set("X-Forwarded-For", userIP)
+
+	// 例外 Host（fast / privacy）上的 JSON-RPC POST 不在这里预检：
+	// 用哪套额度要看请求里的方法，交给 rpcHandler 的 chargeRequest 决定。
+	if isExceptionHost(c.Request.Host) && c.Request.Method == http.MethodPost {
+		return
+	}
+
 	var limitHeader = types.LimitResponse{}
 	tooManyRequests, _ := LimitMiddleware(userIP, true, 1, &limitHeader, c.Request.Host)
 
 	limitHeader.AddHeader(c)
-
-	c.Header("X-Powered-By", "https://x.com/48club_official")
-	c.Request.Header.Set("X-Forwarded-For", userIP)
 
 	if tooManyRequests {
 		c.AbortWithStatus(http.StatusTooManyRequests)
@@ -167,25 +173,51 @@ func AnyHandler(c *gin.Context) {
 	}
 }
 
-func addLimitBatchReq(ip string, reqCount int, h string) bool {
-	if _, ok := config.GlobalConfig.ExceptionLimiterMap[h]; !ok && reqCount > config.GlobalConfig.MaxBatchQuery {
+func isExceptionHost(host string) bool {
+	_, ok := config.GlobalConfig.ExceptionLimiterMap[host]
+	return ok
+}
+
+// chargeRequest 按请求里的方法扣限速额度，返回 true 表示应回 429。
+//
+//   - 全是 skip_limit_methods（发交易类）的请求：普通 Host 不计数（与以前相同）；
+//     例外 Host（exception_limiter，如 fast / privacy）按条数扣该 Host 的例外额度——
+//     这是例外 Host 唯一被放宽的地方。
+//   - 含其它方法（读请求）的请求：不论 Host，都按非交易方法的条数扣全局额度
+//     （80 / 5 s + 720 / 60 s），batch 超过 max_batch_query 直接拒。
+//     以前例外 Host 上的读请求也走例外额度、不受 batch 上限，被用来绕开普通限速。
+//
+// batchCount 的含义见 tools.DecodeRequestBody。res 非空时填入实际使用的额度。
+func chargeRequest(ip, host string, batchCount int, skipLimit bool, res *types.LimitResponse) bool {
+	if skipLimit {
+		if ex, ok := config.GlobalConfig.ExceptionLimiterMap[host]; ok {
+			return ex.Limter.Allow(ip, false, batchCount, res)
+		}
+		return false
+	}
+	if batchCount <= 0 {
+		return false
+	}
+	if batchCount > config.GlobalConfig.MaxBatchQuery {
 		return true
 	}
-	b, _ := LimitMiddleware(ip, false, reqCount, nil, h)
-	return b
+	return limit.Limits.Allow(ip, false, batchCount, res)
 }
 
 func rpcHandler(c *gin.Context, body []byte) {
 	resp, buildRespByAgent, batchCount, skipLimit := tools.DecodeRequestBody(c.Request.Host, body)
-	if !skipLimit {
-		// 统计限速
-		if batchCount > 0 {
-			// 统计批量请求中非 eth_sendRawTransaction 的请求数量
-			if addLimitBatchReq(c.GetString("ip"), batchCount, c.Request.Host) {
-				c.AbortWithStatus(http.StatusTooManyRequests)
-				return
-			}
-		}
+	var limitHeader *types.LimitResponse
+	if isExceptionHost(c.Request.Host) {
+		// CheckIPMiddleware 对例外 Host 的 POST 没有预检、也没写限速头，这里补上
+		limitHeader = &types.LimitResponse{}
+	}
+	tooMany := chargeRequest(c.GetString("ip"), c.Request.Host, batchCount, skipLimit, limitHeader)
+	if limitHeader != nil {
+		limitHeader.AddHeader(c)
+	}
+	if tooMany {
+		c.AbortWithStatus(http.StatusTooManyRequests)
+		return
 	}
 	if buildRespByAgent {
 		c.JSON(http.StatusOK, resp)

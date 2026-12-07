@@ -55,7 +55,8 @@ var BadBatchRequest = errors.New("bad batch request")
 
 // buildRespByAgent: 是否需要由 agent 构建响应
 // resp: 由 agent 构建的响应
-// batchCount: 批量请求中非 eth_sendRawTransaction 的请求数量
+// batchCount: skipLimit 为 false 时是要计入限速的请求条数（batch 里扣掉 skip_limit_methods），
+// skipLimit 为 true 时是发交易类请求的条数（单条为 1）
 // sikpLimit: 是否跳过限制器
 func DecodeRequestBody(host string, body []byte) (resp gin.H, buildRespByAgent bool, batchCount int, skipLimit bool) {
 	batchCount = 1
@@ -113,6 +114,7 @@ func DecodeRequestBody(host string, body []byte) (resp gin.H, buildRespByAgent b
 
 		if txCount == reqCount {
 			skipLimit = true
+			batchCount = reqCount // 全是发交易类方法：batchCount 是交易条数（例外 Host 按它扣额度）
 			return
 		}
 

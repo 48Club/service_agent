@@ -11,6 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Build: `go build ./...`
 - Run: `go run .` — binds `:80` (needs privileges) and must have `config.json` in its working directory; `config.init()` reads it and panics if it is missing or malformed.
 - Fast tests: `go test ./types/`
+- Rate-limit tests: `handler/limit_method_test.go` needs a `config.json` in `handler/` that declares an `exception_limiter` for `fast.bsc-rpc.com` (the file's header comment has one); copy it in, `go test ./handler/ -run 'TestExceptionHost|TestNormalHost'`, then delete it.
 - `tools` and `test` tests import packages that initialize the config, and `go test` runs each package with that package's directory as CWD, so `config.json` must be copied into the package dir first:
   ```bash
   cp config.json tools/ && go test ./tools/ -run TestIsValidMethodName; rm tools/config.json
@@ -41,11 +42,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Single requests: the method name may contain only ASCII letters/digits and at most one `_`; otherwise the agent replies `-32601` without forwarding. Batch requests are **not** method-name-validated.
 - Methods listed in `skip_limit_methods` bypass rate limiting entirely.
 - Agent-answered special cases: `eth_gasPrice` on host `0.48.club` returns `0x1`; `eth_call` with `to == 0x…48` and `value == 48` returns `0x30`. `buildGethResponse` wraps these payloads under `result`.
-- Batches: all-skip-limit batches are not limited; otherwise `batchCount` is the number of non-skip methods and that many units are charged. Batches larger than `max_batch_query` are rejected with 429 unless the host has an exception limiter.
+- Batches: when every call is a `skip_limit_methods` call, `skipLimit` is true and `batchCount` is the number of those calls; otherwise `batchCount` is the number of non-skip calls. How they are charged is decided by `handler.chargeRequest` (below).
 
 ### Rate limiting (`limit`)
 
-Fixed-window per-IP limiters. Global tiers are 80 req/5 s and 720 req/1 min (`limit.Limits`). `CheckIPMiddleware` does a pass-only check and emits `X-RateLimit-*` headers; actual counting happens in `rpcHandler` / `handleWebSocket` via `addLimitBatchReq`. IP keys come from `tools.FormatIP`: exact IPv4, IPv6 collapsed to `/64`. Per-domain `exception_limiter` entries replace the global limits and require the matching `x-48-token` header (`CheckHeader`).
+Fixed-window per-IP limiters. Global tiers are 80 req/5 s and 720 req/1 min (`limit.Limits`). IP keys come from `tools.FormatIP`: exact IPv4, IPv6 collapsed to `/64`. Counting happens in `rpcHandler` / `handleWebSocket` via `handler.chargeRequest`:
+
+- Requests made only of `skip_limit_methods` (transaction sending): not counted on normal hosts; on an `exception_limiter` host they are charged per call against that host's exception quota. This is the only thing an exception host relaxes.
+- Requests containing any other method (reads): charged per non-skip call against the global tiers on every host, and batches larger than `max_batch_query` get 429 on every host.
+
+Until 2026-12 the exception quota applied to every method on the exception host and skipped the batch cap, so `fast.bsc-rpc.com` / `privacy.bsc-rpc.com` were used for heavy read traffic (~80 Multicall/s from one client) that bypassed the normal limits; `handler/limit_method_test.go` pins the new behaviour.
+
+`CheckIPMiddleware` still does a pass-only pre-check and emits `X-RateLimit-*` headers for everything except JSON-RPC POSTs (and WebSocket text messages) on exception hosts, whose quota depends on the methods and is checked in `chargeRequest` (headers are written there). On normal hosts the pre-check also applies to transaction-only requests, so an IP that has used up its read quota gets 429 for `eth_sendRawTransaction` too (unchanged). Exception entries still require the matching `x-48-token` header (`CheckHeader`).
 
 ### IP trust (`tools.CheckGinIP`, `cloudflare`)
 

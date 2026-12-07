@@ -65,24 +65,21 @@ func handleWebSocket(c *gin.Context, toHost string) {
 					log.Println("Read error from client:", err)
 					return
 				}
-				tooManyRequests, _ := LimitMiddleware(ip, true, 1, nil, host)
-				if tooManyRequests {
-					_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "Too many requests"))
-					return
+				// 例外 Host 的文本消息按方法扣额度（chargeRequest），不做这一步预检
+				if !isExceptionHost(host) || messageType != websocket.TextMessage {
+					tooManyRequests, _ := LimitMiddleware(ip, true, 1, nil, host)
+					if tooManyRequests {
+						_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "Too many requests"))
+						return
+					}
 				}
 
 				if messageType == websocket.TextMessage {
-					resp, buildRespByAgent, batchCount, sikpLimit := tools.DecodeRequestBody(host, message)
+					resp, buildRespByAgent, batchCount, skipLimit := tools.DecodeRequestBody(host, message)
 
-					if !sikpLimit {
-						// 统计限速
-						if batchCount > 0 {
-							// 统计批量请求中非 eth_sendRawTransaction 的请求数量
-							if addLimitBatchReq(ip, batchCount, host) {
-								_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "Too many requests"))
-								return
-							}
-						}
+					if chargeRequest(ip, host, batchCount, skipLimit, nil) {
+						_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "Too many requests"))
+						return
 					}
 
 					if buildRespByAgent {
