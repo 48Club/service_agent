@@ -11,6 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - Build: `go build ./...`
 - Run: `go run .` — binds `:80` (needs privileges) and must have `config.json` in its working directory; `config.init()` reads it and panics if it is missing or malformed.
 - Fast tests: `go test ./types/`
+- Rate-limit tests: `handler/limit_method_test.go` needs a `config.json` in `handler/` that declares an `exception_limiter` for `fast.bsc-rpc.com` (the file's header comment has one); copy it in, `go test ./handler/ -run 'TestReads|TestTransactions|TestReadBatch'`, then delete it.
 - `tools` and `test` tests import packages that initialize the config, and `go test` runs each package with that package's directory as CWD, so `config.json` must be copied into the package dir first:
   ```bash
   cp config.json tools/ && go test ./tools/ -run TestIsValidMethodName; rm tools/config.json
@@ -39,13 +40,20 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - Classifies the body by its first non-space byte: `{` single request, `[` batch. Unparseable JSON is forwarded untouched.
 - Single requests: the method name may contain only ASCII letters/digits and at most one `_`; otherwise the agent replies `-32601` without forwarding. Batch requests are **not** method-name-validated.
-- Methods listed in `skip_limit_methods` bypass rate limiting entirely.
+- Methods listed in `skip_limit_methods` (transaction sending) are never rate limited, on any host.
 - Agent-answered special cases: `eth_gasPrice` on host `0.48.club` returns `0x1`; `eth_call` with `to == 0x…48` and `value == 48` returns `0x30`. `buildGethResponse` wraps these payloads under `result`.
-- Batches: all-skip-limit batches are not limited; otherwise `batchCount` is the number of non-skip methods and that many units are charged. Batches larger than `max_batch_query` are rejected with 429 unless the host has an exception limiter.
+- Batches: when every call is a `skip_limit_methods` call, `skipLimit` is true (and `batchCount` is the number of those calls); otherwise `batchCount` is the number of non-skip calls. How they are charged is decided by `handler.chargeRequest` (below).
 
 ### Rate limiting (`limit`)
 
-Fixed-window per-IP limiters. Global tiers are 80 req/5 s and 720 req/1 min (`limit.Limits`). `CheckIPMiddleware` does a pass-only check and emits `X-RateLimit-*` headers; actual counting happens in `rpcHandler` / `handleWebSocket` via `addLimitBatchReq`. IP keys come from `tools.FormatIP`: exact IPv4, IPv6 collapsed to `/64`. Per-domain `exception_limiter` entries replace the global limits and require the matching `x-48-token` header (`CheckHeader`).
+Fixed-window per-IP limiters. Global tiers are 80 req/5 s and 720 req/1 min (`limit.Limits`). IP keys come from `tools.FormatIP`: exact IPv4, IPv6 collapsed to `/64`. The rules do not depend on the Host. JSON-RPC (HTTP POST and WebSocket text messages) is charged in `rpcHandler` / `handleWebSocket` via `handler.chargeRequest`:
+
+- Requests made only of `skip_limit_methods` (transaction sending, e.g. `eth_sendRawTransaction`) are never limited: not counted, any batch size, and not blocked when the IP has used up its read quota.
+- Requests containing any other method are charged per non-skip call against the global tiers, and batches with more than `max_batch_query` such calls get 429. Transactions inside a mixed batch are not counted.
+
+`CheckIPMiddleware` does not pre-check POSTs (the decision needs the methods); `rpcHandler` writes the `X-RateLimit-*` headers. Other requests (GET and other non-JSON-RPC traffic, non-text WebSocket messages) get a pass-only pre-check against the global tiers.
+
+Until 2026-12 the rules were per Host: `exception_limiter` hosts (`fast.bsc-rpc.com`, `privacy.bsc-rpc.com`) gave every method 400 req/5 s and skipped the batch cap, which let one client push ~80 Multicall reads per second through them; and on normal hosts the pre-check could 429 `eth_sendRawTransaction` once the IP had used its read quota. `exception_limiter` entries are still parsed and their `x-48-token` is still enforced by `CheckHeader`, but `window` / `limit` no longer have any effect. `handler/limit_method_test.go` pins the behaviour.
 
 ### IP trust (`tools.CheckGinIP`, `cloudflare`)
 

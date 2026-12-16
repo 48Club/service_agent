@@ -35,6 +35,9 @@ type GetLogsWatchConfig struct {
 	Collector *stats.Collector `json:"-"`
 }
 
+// exceptionLimiter 是按 Host 的例外项。自 2026-12 起限速不再看 Host（发交易不限频、
+// 其它方法走全局额度，见 handler.chargeRequest），Window / Limit 仍可解析但不再生效；
+// 只有 XToken（x-48-token）仍被 handler.CheckHeader 校验。
 type exceptionLimiter struct {
 	Domain string                    `json:"domain"`
 	Window time.Duration             `json:"window"`
