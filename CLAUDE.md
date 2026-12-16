@@ -26,7 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ### Entry point and middleware
 
-`main.go` registers no routes: both `NoRoute` and `NoMethod` go to `handler.AnyHandler`, so every RPC request funnels through one handler. Middleware order: `CustomLoggerMiddleware` (suppresses routine statuses 200/204/429/422 and websocket 400), CORS `*`, `CheckHeader` (per-domain `X-48-Token` gate), `SetMaxRequestBodySize` (0.5 MB request cap), `CheckIPMiddleware` (CDN trust + rate-limit check + `X-RateLimit-*` headers), `CustomRecoveryMiddleware`. `TrustedPlatform` is Cloudflare by default so `c.ClientIP()` honors `CF-Connecting-IP`; the `cdn_platforms` config value overrides it.
+`main.go` registers no routes: both `NoRoute` and `NoMethod` go to `handler.AnyHandler`, so every RPC request funnels through one handler. Middleware order: `CustomLoggerMiddleware` (suppresses routine statuses 200/204/429/422 and websocket 400), CORS `*` (`handler.CORSConfig`, preflight Max-Age 7200 s), `CheckHeader` (per-domain `X-48-Token` gate), `SetMaxRequestBodySize` (0.5 MB request cap), `CheckIPMiddleware` (CDN trust + rate-limit check + `X-RateLimit-*` headers), `CustomRecoveryMiddleware`. `TrustedPlatform` is Cloudflare by default so `c.ClientIP()` honors `CF-Connecting-IP`; the `cdn_platforms` config value overrides it.
 
 ### Request routing (`handler.AnyHandler`)
 
@@ -61,7 +61,9 @@ The direct peer (`RemoteIP`) must be a Cloudflare IP (embedded `cloudflare/ips-v
 
 ### Proxying (`handler.proxyHandler`)
 
-`httputil.ReverseProxy` to `sentry`: preserves the client `Host`, strips `cf-*` request headers, sets `X-Forwarded-Proto`, caps the response body at 100 MB, and returns 502 on upstream errors. The local `ethclient` package's `Send2Sentry` exists but is not used by the request path.
+`httputil.ReverseProxy` to `sentry`: preserves the client `Host`, strips `cf-*` request headers, sets `X-Forwarded-Proto`, caps the response body at 100 MB, and returns 502 on upstream errors.
+
+Browser simple requests (2026-12, OKX asked to skip the CORS preflight when an in-app page broadcasts transactions): a `POST` whose Content-Type media type is `text/plain` (browsers send `text/plain;charset=UTF-8` for a string body) is forwarded with `Content-Type: application/json`, because geth answers 415 to anything that is not a JSON type. Such a request is still parsed, limited and answered as JSON-RPC like any other. Other methods and content types are passed through unchanged. Preflight answers carry `Access-Control-Max-Age: 7200` (`handler.CORSConfig`; without it Chromium caches a preflight for only 5 s). Same behaviour as comptoir (its 2026-12-12 change). Tests: `handler/simple_request_test.go` (needs a `config.json` in `handler/`). The local `ethclient` package's `Send2Sentry` exists but is not used by the request path.
 
 ### eth_getLogs range statistics (`stats`, `tools/getlogs.go`)
 
