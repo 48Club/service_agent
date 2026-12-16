@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"github.com/48Club/service_agent/tools"
 	"github.com/48Club/service_agent/types"
 	mapset "github.com/deckarep/golang-set/v2"
+	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 )
 
@@ -225,6 +227,11 @@ func proxyHandler(c *gin.Context, body []byte, toHost string) {
 				req.Header.Set("X-Forwarded-Proto", "http")
 			}
 
+			if c.Request.Method == http.MethodPost && isTextPlain(c.Request.Header.Get("Content-Type")) {
+				// 浏览器简单请求：text/plain 的 JSON-RPC 以 application/json 交给 geth（geth 只认 JSON 类型，否则 415）
+				req.Header.Set("Content-Type", "application/json")
+			}
+
 			req.ContentLength = int64(len(body))
 			req.Body = io.NopCloser(bytes.NewReader(body))
 		},
@@ -253,4 +260,32 @@ func init() {
 	httpTransport.DisableKeepAlives = false
 	httpTransport.MaxIdleConns = 120
 	httpTransport.IdleConnTimeout = 65 * time.Second
+}
+
+// CORSConfig 是入口的 CORS 设置（main.go 使用；单独导出便于测试）。
+//
+// MaxAge 7200 秒：浏览器对同一页面两小时内最多预检一次（与 comptoir 一致；
+// Chromium 上限 2 小时，WebKit 自己截到 10 分钟）。未设置时不回 Max-Age，
+// Chromium 默认只缓存 5 秒，几乎每次发 application/json 都要多一次 OPTIONS。
+func CORSConfig() cors.Config {
+	return cors.Config{
+		AllowOrigins: []string{"*"},
+		AllowMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowHeaders: []string{"Accept", "Authorization", "Cache-Control", "Content-Type", "DNT", "If-Modified-Since", "Keep-Alive", "Origin", "User-Agent", "X-Requested-With"},
+		MaxAge:       2 * time.Hour,
+	}
+}
+
+// isTextPlain 报告 Content-Type 的媒体类型是不是 text/plain（忽略 charset 等参数、大小写）。
+//
+// 浏览器简单请求（2026-12：OKX 想让 App 内网页广播交易省掉 CORS 预检）：
+// POST + Content-Type text/plain + 不带自定义头时浏览器不发 OPTIONS，冷连接上少一次往返。
+// 浏览器给字符串 body 的默认值就是 text/plain;charset=UTF-8。这类请求的 body 仍是 JSON-RPC，
+// 按 JSON-RPC 限速与处理；只有 POST 放宽，其余类型照旧由 geth 回 415。与 comptoir 的做法一致。
+func isTextPlain(ct string) bool {
+	if ct == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	return err == nil && mt == "text/plain"
 }
