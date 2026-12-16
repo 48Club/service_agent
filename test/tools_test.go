@@ -5,7 +5,7 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/48Club/service_agent/handler"
+	"github.com/48Club/service_agent/limit"
 	"github.com/48Club/service_agent/types"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -36,6 +36,6 @@ func TestMapSetTest(t *testing.T) {
 
 func TestLimitRes(t *testing.T) {
 	l := types.LimitResponse{}
-	handler.LimitMiddleware("0.0.0.0", false, 1, &l, "")
+	limit.Limits.Allow("0.0.0.0", false, 1, &l)
 	t.Log(l.Limit.ToString(), l.Remaining.ToString())
 }

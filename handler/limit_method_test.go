@@ -113,67 +113,59 @@ func batch(method string, n int) string {
 	return string(b)
 }
 
-// Reads on the exception host now get the normal limit (79 per 5 s; the
-// limiter admits used+count < limit), not the 400 / 5 s exception.
-func TestExceptionHostReadsUseGlobalLimit(t *testing.T) {
+// Reads use the global limit on every host, including exception hosts:
+// 79 per 5 s (the limiter admits used+count < limit), not the old 400 / 5 s.
+func TestReadsUseGlobalLimitEverywhere(t *testing.T) {
 	setupLimits(t)
 	r := newTestEngine(t)
-	got := countUntil429(200, func() int { return post(r, testExceptionHost, "203.0.113.1", rpc("eth_call")).Code })
-	if got != 79 {
-		t.Fatalf("eth_call on %s: %d passed before 429, want 79 (global 80/5s)", testExceptionHost, got)
+	for i, host := range []string{testExceptionHost, testNormalHost} {
+		ip := fmt.Sprintf("203.0.113.%d", 10+i)
+		if got := countUntil429(200, func() int { return post(r, host, ip, rpc("eth_call")).Code }); got != 79 {
+			t.Fatalf("eth_call on %s: %d passed before 429, want 79 (global 80/5s)", host, got)
+		}
 	}
 }
 
-// Transactions on the exception host keep the higher exception limit (399 per 5 s),
-// and are not blocked by reads that already used up the IP's global quota.
-func TestExceptionHostTxKeepsExceptionLimit(t *testing.T) {
-	setupLimits(t)
-	r := newTestEngine(t)
-	ip := "203.0.113.2"
-	reads := countUntil429(200, func() int { return post(r, testExceptionHost, ip, rpc("eth_call")).Code })
-	if reads != 79 {
-		t.Fatalf("setup: reads passed %d, want 79", reads)
-	}
-	got := countUntil429(500, func() int { return post(r, testExceptionHost, ip, rpc("eth_sendRawTransaction")).Code })
-	if got != 399 {
-		t.Fatalf("eth_sendRawTransaction on %s after reads exhausted global quota: %d passed, want 399", testExceptionHost, got)
-	}
-	// an all-transaction batch is charged per item against the exception quota
-	setupLimits(t)
-	if c := post(r, testExceptionHost, "203.0.113.3", batch("eth_sendRawTransaction", 100)).Code; c != http.StatusOK {
-		t.Fatalf("100-tx batch on %s: got %d, want 200 (batch cap does not apply to tx-only batches on exception hosts)", testExceptionHost, c)
-	}
-}
-
-// Read batches on the exception host now obey max_batch_query.
-func TestExceptionHostReadBatchCap(t *testing.T) {
-	setupLimits(t)
-	r := newTestEngine(t)
-	if c := post(r, testExceptionHost, "203.0.113.4", batch("eth_call", 41)).Code; c != http.StatusTooManyRequests {
-		t.Fatalf("41-call read batch on %s: got %d, want 429", testExceptionHost, c)
-	}
-	if c := post(r, testExceptionHost, "203.0.113.5", batch("eth_call", 40)).Code; c != http.StatusOK {
-		t.Fatalf("40-call read batch on %s: got %d, want 200", testExceptionHost, c)
+// Transaction-only requests are never limited, on any host, and are not
+// blocked once the IP has used up its read quota.
+func TestTransactionsNeverLimited(t *testing.T) {
+	for i, host := range []string{testExceptionHost, testNormalHost} {
+		setupLimits(t)
+		r := newTestEngine(t)
+		ip := fmt.Sprintf("203.0.113.%d", 20+i)
+		if reads := countUntil429(200, func() int { return post(r, host, ip, rpc("eth_call")).Code }); reads != 79 {
+			t.Fatalf("setup on %s: reads passed %d, want 79", host, reads)
+		}
+		if got := countUntil429(1000, func() int { return post(r, host, ip, rpc("eth_sendRawTransaction")).Code }); got != 1000 {
+			t.Fatalf("eth_sendRawTransaction on %s after reads exhausted quota: blocked after %d, want never", host, got)
+		}
+		// a large all-transaction batch is not limited either
+		if c := post(r, host, ip, batch("eth_sendRawTransaction", 500)).Code; c != http.StatusOK {
+			t.Fatalf("500-tx batch on %s: got %d, want 200", host, c)
+		}
+		// reads are still blocked for this IP
+		if c := post(r, host, ip, rpc("eth_call")).Code; c != http.StatusTooManyRequests {
+			t.Fatalf("eth_call on %s after quota: got %d, want 429", host, c)
+		}
 	}
 }
 
-// Normal hosts behave as before: reads 79 / 5 s, transactions not counted but
-// still pre-checked against the IP's global quota.
-func TestNormalHostUnchanged(t *testing.T) {
-	setupLimits(t)
-	r := newTestEngine(t)
-	ip := "203.0.113.6"
-	if got := countUntil429(200, func() int { return post(r, testNormalHost, ip, rpc("eth_call")).Code }); got != 79 {
-		t.Fatalf("eth_call on %s: %d passed, want 79", testNormalHost, got)
-	}
-	if c := post(r, testNormalHost, ip, rpc("eth_sendRawTransaction")).Code; c != http.StatusTooManyRequests {
-		t.Fatalf("tx on %s after reads exhausted quota: got %d, want 429 (unchanged pre-check)", testNormalHost, c)
-	}
-	setupLimits(t)
-	if got := countUntil429(1000, func() int { return post(r, testNormalHost, "203.0.113.7", rpc("eth_sendRawTransaction")).Code }); got != 1000 {
-		t.Fatalf("tx-only on %s: blocked after %d, want never (not counted)", testNormalHost, got)
-	}
-	if c := post(r, testNormalHost, "203.0.113.8", batch("eth_call", 41)).Code; c != http.StatusTooManyRequests {
-		t.Fatalf("41-call batch on %s: got %d, want 429", testNormalHost, c)
+// Read batches obey max_batch_query on every host; transactions inside a mixed
+// batch are not counted.
+func TestReadBatchCapEverywhere(t *testing.T) {
+	for i, host := range []string{testExceptionHost, testNormalHost} {
+		setupLimits(t)
+		r := newTestEngine(t)
+		if c := post(r, host, fmt.Sprintf("203.0.113.%d", 30+i), batch("eth_call", 41)).Code; c != http.StatusTooManyRequests {
+			t.Fatalf("41-call read batch on %s: got %d, want 429", host, c)
+		}
+		if c := post(r, host, fmt.Sprintf("203.0.113.%d", 40+i), batch("eth_call", 40)).Code; c != http.StatusOK {
+			t.Fatalf("40-call read batch on %s: got %d, want 200", host, c)
+		}
+		// 40 reads + 60 transactions: only the 40 reads count
+		mixed := strings.TrimSuffix(batch("eth_call", 40), "]") + "," + strings.TrimPrefix(batch("eth_sendRawTransaction", 60), "[")
+		if c := post(r, host, fmt.Sprintf("203.0.113.%d", 50+i), mixed).Code; c != http.StatusOK {
+			t.Fatalf("40 reads + 60 tx batch on %s: got %d, want 200", host, c)
+		}
 	}
 }

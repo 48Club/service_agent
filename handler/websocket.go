@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/48Club/service_agent/limit"
 	"github.com/48Club/service_agent/tools"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -65,10 +66,10 @@ func handleWebSocket(c *gin.Context, toHost string) {
 					log.Println("Read error from client:", err)
 					return
 				}
-				// 例外 Host 的文本消息按方法扣额度（chargeRequest），不做这一步预检
-				if !isExceptionHost(host) || messageType != websocket.TextMessage {
-					tooManyRequests, _ := LimitMiddleware(ip, true, 1, nil, host)
-					if tooManyRequests {
+				// 文本消息（JSON-RPC）按方法扣额度（chargeRequest），发交易不限频，这里不预检；
+				// 其它消息按全局额度预检
+				if messageType != websocket.TextMessage {
+					if limit.Limits.Allow(ip, true, 1, nil) {
 						_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "Too many requests"))
 						return
 					}
@@ -77,7 +78,7 @@ func handleWebSocket(c *gin.Context, toHost string) {
 				if messageType == websocket.TextMessage {
 					resp, buildRespByAgent, batchCount, skipLimit := tools.DecodeRequestBody(host, message)
 
-					if chargeRequest(ip, host, batchCount, skipLimit, nil) {
+					if chargeRequest(ip, batchCount, skipLimit, nil) {
 						_ = conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "Too many requests"))
 						return
 					}
